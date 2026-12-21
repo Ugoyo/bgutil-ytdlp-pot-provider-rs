@@ -50,11 +50,19 @@ jobs:
           for i in $(seq 1 60); do [ -f "$HOME/.mitmproxy/mitmproxy-ca-cert.pem" ] && break; sleep 1; done
           ls -l "$HOME/.mitmproxy"
           echo "CA_PEM=$HOME/.mitmproxy/mitmproxy-ca-cert.pem" >> "$GITHUB_ENV"
+          cat > "$RUNNER_TEMP/run_pot.sh" <<'SH'
+          run_pot() {
+            # Fresh state for every attempt, so no cached token hides the network path.
+            rm -rf "$HOME/.cache/bgutil-ytdlp-pot-provider" "$HOME/Library/Caches/bgutil-ytdlp-pot-provider" "$LOCALAPPDATA/bgutil-ytdlp-pot-provider" 2>/dev/null
+            perl -e 'alarm shift; exec @ARGV' 180 "$BIN" --bypass-cache --content-binding dQw4w9WgXcQ
+          }
+          SH
+          echo "BASH_ENV=$RUNNER_TEMP/run_pot.sh" >> "$GITHUB_ENV"
       - name: Control - direct, no proxy
         continue-on-error: true
         run: |
           set +e
-          timeout 180 "$BIN" --content-binding dQw4w9WgXcQ | cut -c1-60
+          run_pot 2>&1 | cut -c1-400 | tail -40
           echo "exit=${PIPESTATUS[0]}"
       - name: Before - proxy, CA not trusted
         continue-on-error: true
@@ -64,7 +72,7 @@ jobs:
           RUST_LOG: debug
         run: |
           set +e
-          timeout 180 "$BIN" --content-binding dQw4w9WgXcQ 2>&1 | cut -c1-400 | tail -40
+          run_pot 2>&1 | cut -c1-400 | tail -40
           echo "exit=${PIPESTATUS[0]}"
       - name: Trust the proxy CA in the OS store
         run: |
@@ -73,7 +81,7 @@ jobs:
             Linux) sudo cp "$CA_PEM" /usr/local/share/ca-certificates/mitmproxy-test.crt && sudo update-ca-certificates ;;
             macOS) sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "$CA_PEM" ;;
           esac
-          curl -sS -o /dev/null -w "curl via proxy with OS store: %{http_code}\n" -x http://127.0.0.1:8080 https://www.youtube.com/ || true
+          curl -sS -o /dev/null -w "curl via proxy with OS store: %{http_code}\n" --ssl-no-revoke -x http://127.0.0.1:8080 https://www.youtube.com/ || true
       - name: After - proxy, CA trusted by the OS
         continue-on-error: true
         env:
@@ -82,7 +90,7 @@ jobs:
           RUST_LOG: debug
         run: |
           set +e
-          timeout 180 "$BIN" --content-binding dQw4w9WgXcQ 2>&1 | cut -c1-400 | tail -40
+          run_pot 2>&1 | cut -c1-400 | tail -40
           echo "exit=${PIPESTATUS[0]}"
       - name: Proxy log
         if: always()
