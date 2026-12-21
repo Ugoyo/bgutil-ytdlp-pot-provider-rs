@@ -1,0 +1,89 @@
+name: TLS probe (release binary)
+
+on:
+  push:
+    branches: [ci/tls-probe]
+
+jobs:
+  features:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: reqwest features in the resolved graph
+        run: |
+          cargo tree -e features -i reqwest --target x86_64-pc-windows-msvc | head -60
+          echo ----
+          cargo tree -e normal -i native-tls --target x86_64-pc-windows-msvc | head -20 || true
+
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            asset: bgutil-pot-windows-x86_64.exe
+          - os: ubuntu-latest
+            asset: bgutil-pot-linux-x86_64
+          - os: macos-latest
+            asset: bgutil-pot-macos-aarch64
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Download release binary
+        run: |
+          mkdir bin
+          gh release download v0.8.1 --repo jim60105/bgutil-ytdlp-pot-provider-rs --pattern "${{ matrix.asset }}" --dir bin
+          chmod +x "bin/${{ matrix.asset }}"
+          echo "BIN=$PWD/bin/${{ matrix.asset }}" >> "$GITHUB_ENV"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Start TLS-intercepting proxy
+        run: |
+          pip install --quiet mitmproxy
+          nohup mitmdump --listen-host 127.0.0.1 -p 8080 --set flow_detail=1 > mitm.log 2>&1 &
+          for i in $(seq 1 60); do [ -f "$HOME/.mitmproxy/mitmproxy-ca-cert.pem" ] && break; sleep 1; done
+          ls -l "$HOME/.mitmproxy"
+          echo "CA_PEM=$HOME/.mitmproxy/mitmproxy-ca-cert.pem" >> "$GITHUB_ENV"
+      - name: Control - direct, no proxy
+        continue-on-error: true
+        run: |
+          set +e
+          timeout 180 "$BIN" --content-binding dQw4w9WgXcQ | cut -c1-60
+          echo "exit=${PIPESTATUS[0]}"
+      - name: Before - proxy, CA not trusted
+        continue-on-error: true
+        env:
+          HTTPS_PROXY: http://127.0.0.1:8080
+          HTTP_PROXY: http://127.0.0.1:8080
+          RUST_LOG: debug
+        run: |
+          set +e
+          timeout 180 "$BIN" --content-binding dQw4w9WgXcQ 2>&1 | cut -c1-400 | tail -40
+          echo "exit=${PIPESTATUS[0]}"
+      - name: Trust the proxy CA in the OS store
+        run: |
+          case "$RUNNER_OS" in
+            Windows) certutil -addstore -f Root "$(cygpath -w "$CA_PEM")" ;;
+            Linux) sudo cp "$CA_PEM" /usr/local/share/ca-certificates/mitmproxy-test.crt && sudo update-ca-certificates ;;
+            macOS) sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "$CA_PEM" ;;
+          esac
+          curl -sS -o /dev/null -w "curl via proxy with OS store: %{http_code}\n" -x http://127.0.0.1:8080 https://www.youtube.com/ || true
+      - name: After - proxy, CA trusted by the OS
+        continue-on-error: true
+        env:
+          HTTPS_PROXY: http://127.0.0.1:8080
+          HTTP_PROXY: http://127.0.0.1:8080
+          RUST_LOG: debug
+        run: |
+          set +e
+          timeout 180 "$BIN" --content-binding dQw4w9WgXcQ 2>&1 | cut -c1-400 | tail -40
+          echo "exit=${PIPESTATUS[0]}"
+      - name: Proxy log
+        if: always()
+        run: tail -c 6000 mitm.log
